@@ -8,11 +8,11 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{sync_channel, SyncSender},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -147,48 +147,60 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
         shell_pid,
     };
     let alive = Arc::new(AtomicBool::new(true));
+    let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
     let output_terminal = terminal.clone();
     let output_alive = alive.clone();
+    let output_wake = wake.clone();
     thread::spawn(move || {
         let mut buffer = [0u8; 16_384];
         while let Ok(count) = reader.read(&mut buffer) {
             if count == 0 {
                 break;
             }
-            let mut state = output_terminal.lock().unwrap_or_else(|e| e.into_inner());
-            let previous_title = state.parser.callbacks().title.clone();
-            state.parser.process(&buffer[..count]);
-            if scan_program_status(&mut state, &buffer[..count]).is_err() {
-                break;
-            }
-            let title = state.parser.callbacks().title.clone();
-            if title != previous_title {
-                state.titles.observe(&title, Instant::now());
-            }
-            let keyboard = state
-                .parser
-                .callbacks()
-                .keyboard_flags(state.parser.screen());
-            state.keyboard.store(keyboard, Ordering::Release);
-            let replies = std::mem::take(&mut state.parser.callbacks_mut().replies);
-            if state.subscribers.is_empty()
-                && !replies.is_empty()
-                && state
-                    .writer
-                    .write_all(&replies)
-                    .and_then(|_| state.writer.flush())
-                    .is_err()
-            {
-                break;
-            }
-            // The daemon answered any OSC 7501 feature query above, so client
-            // terminals must not see (and answer) it again.
-            match super::program_status::strip_queries(&buffer[..count]) {
-                Some(stripped) => broadcast_output(&mut state, &stripped),
-                None => broadcast_output(&mut state, &buffer[..count]),
+            let should_wake = {
+                let mut state = output_terminal.lock().unwrap_or_else(|e| e.into_inner());
+                let previous_title = state.parser.callbacks().title.clone();
+                let previous_status_gen = state.program_status.generation;
+                state.parser.process(&buffer[..count]);
+                if scan_program_status(&mut state, &buffer[..count]).is_err() {
+                    break;
+                }
+                let title = state.parser.callbacks().title.clone();
+                let title_changed = title != previous_title;
+                if title_changed {
+                    state.titles.observe(&title, Instant::now());
+                }
+                let status_changed = state.program_status.generation != previous_status_gen;
+                let keyboard = state
+                    .parser
+                    .callbacks()
+                    .keyboard_flags(state.parser.screen());
+                state.keyboard.store(keyboard, Ordering::Release);
+                let replies = std::mem::take(&mut state.parser.callbacks_mut().replies);
+                if state.subscribers.is_empty()
+                    && !replies.is_empty()
+                    && state
+                        .writer
+                        .write_all(&replies)
+                        .and_then(|_| state.writer.flush())
+                        .is_err()
+                {
+                    break;
+                }
+                // The daemon answered any OSC 7501 feature query above, so client
+                // terminals must not see (and answer) it again.
+                match super::program_status::strip_queries(&buffer[..count]) {
+                    Some(stripped) => broadcast_output(&mut state, &stripped),
+                    None => broadcast_output(&mut state, &buffer[..count]),
+                }
+                title_changed || status_changed
+            };
+            if should_wake {
+                notify_wake(&output_wake);
             }
         }
         output_alive.store(false, Ordering::Release);
+        notify_wake(&output_wake);
     });
     // The registry file is published only after ConPTY and its reader are ready.
     let temporary = endpoint_path.with_extension("new");
@@ -197,42 +209,75 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
         fs::remove_file(&endpoint_path)?;
     }
     fs::rename(temporary, &endpoint_path)?;
-    listener.set_nonblocking(true)?;
-    let mut workers = Vec::new();
+    // CDXC:PlatformSupport 2026-12-14 WHY:
+    // Non-blocking listener.accept() with thread::sleep(10ms) added a ~10.5 ms latency floor to
+    // every IPC (ping, grid, history, list) and kept every idle wmx.exe waking at 100 Hz.
+    // Accept on a dedicated blocking thread and sleep the maintenance loop on a Condvar until
+    // title/program-status timers, output changes, kill, or a 1 s child-exit check wake it.
+    let accepting = Arc::new(AtomicBool::new(true));
+    let accept_flag = accepting.clone();
+    let accept_terminal = terminal.clone();
+    let accept_endpoint = endpoint.clone();
+    let accept_wake = wake.clone();
+    let accept_thread = thread::spawn(move || {
+        let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+        while accept_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if !accept_flag.load(Ordering::Acquire) {
+                        drop(stream);
+                        break;
+                    }
+                    workers.retain(|worker| !worker.is_finished());
+                    if workers.len() >= 64 {
+                        drop(stream);
+                        continue;
+                    }
+                    let state = accept_terminal.clone();
+                    let endpoint = accept_endpoint.clone();
+                    let wake = accept_wake.clone();
+                    workers.push(thread::spawn(move || {
+                        let mut error_stream = stream.try_clone().ok();
+                        if let Err(error) = serve(stream, state, &endpoint, &wake) {
+                            if let Some(stream) = error_stream.as_mut() {
+                                let _ = write_frame(stream, &json!({"error": error.to_string()}));
+                            }
+                        }
+                    }));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        workers
+    });
     while alive.load(Ordering::Acquire) && child.try_wait()?.is_none() {
-        {
+        let seen_seq = *wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        let wait_for = {
             let mut state = terminal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(title) = state.titles.take_due(Instant::now()) {
+            let now = Instant::now();
+            if let Some(title) = state.titles.take_due(now) {
                 state
                     .title_subscribers
                     .retain(|client| client.try_send(title.clone()).is_ok());
             }
             flush_program_status(&mut state);
+            next_maintenance_wait(&state, now)
+        };
+        if !alive.load(Ordering::Acquire) {
+            break;
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                workers.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
-                if workers.len() >= 64 {
-                    drop(stream);
-                    continue;
-                }
-                let state = terminal.clone();
-                let endpoint = endpoint.clone();
-                workers.push(thread::spawn(move || {
-                    let mut error_stream = stream.try_clone().ok();
-                    if let Err(error) = serve(stream, state, &endpoint) {
-                        if let Some(stream) = error_stream.as_mut() {
-                            let _ = write_frame(stream, &json!({"error": error.to_string()}));
-                        }
-                    }
-                }));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10))
-            }
-            Err(error) => return Err(error.into()),
+        let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == seen_seq {
+            let _ = wake.1.wait_timeout(guard, wait_for);
         }
     }
+    accepting.store(false, Ordering::Release);
+    let _ = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], endpoint.port)),
+        Duration::from_millis(200),
+    );
+    let workers = accept_thread.join().unwrap_or_default();
     {
         let mut state = terminal.lock().unwrap_or_else(|error| error.into_inner());
         state.subscribers.clear();
@@ -244,10 +289,43 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
         let _ = worker.join();
     }
     let _ = fs::remove_file(&endpoint_path);
+    drop(lock);
+    let _ = fs::remove_file(endpoint_path.with_extension("lock"));
     Ok(())
 }
 
-fn serve(mut stream: TcpStream, terminal: Arc<Mutex<Terminal>>, endpoint: &Endpoint) -> Result<()> {
+fn notify_wake(wake: &(Mutex<u64>, Condvar)) {
+    let mut seq = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    wake.1.notify_all();
+}
+
+fn next_maintenance_wait(state: &Terminal, now: Instant) -> Duration {
+    let mut wait = Duration::from_secs(1);
+    if let Some(title_due) = state.titles.next_due(now) {
+        wait = wait.min(title_due);
+    }
+    if state.program_status.generation != state.program_status_sent_generation {
+        let status_due = state
+            .program_status_last_emit
+            .map_or(Duration::ZERO, |last| {
+                PROGRAM_STATUS_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+            });
+        wait = wait.min(status_due);
+    } else if state.program_status_reporter.is_some() {
+        let exit_due = Duration::from_secs(1)
+            .saturating_sub(now.saturating_duration_since(state.program_status_last_exit_check));
+        wait = wait.min(exit_due);
+    }
+    wait.max(Duration::from_millis(1))
+}
+
+fn serve(
+    mut stream: TcpStream,
+    terminal: Arc<Mutex<Terminal>>,
+    endpoint: &Endpoint,
+    wake: &(Mutex<u64>, Condvar),
+) -> Result<()> {
     // Winsock inherits the listener's nonblocking mode. A client may connect
     // before it writes its first frame, so restore blocking reads with a deadline.
     stream.set_nonblocking(false)?;
@@ -533,6 +611,7 @@ fn serve(mut stream: TcpStream, terminal: Arc<Mutex<Terminal>>, endpoint: &Endpo
                 {
                     return Err(std::io::Error::last_os_error().into());
                 }
+                notify_wake(wake);
                 json!({"ok": true})
             }
             _ => bail!("Unknown native session operation"),

@@ -48,6 +48,27 @@ impl Coalescer {
         self.emitted.as_ref().map(|(title, _, _)| title.as_str())
     }
 
+    pub fn next_due(&self, now: Instant) -> Option<Duration> {
+        let mut soonest: Option<Duration> = None;
+        let mut consider = |remaining: Duration| {
+            soonest = Some(match soonest {
+                Some(current) => current.min(remaining),
+                None => remaining,
+            });
+        };
+        if let Some((burst, changed)) = self.pending {
+            let settle = Duration::from_secs(1).saturating_sub(now.duration_since(changed));
+            let max_wait = Duration::from_secs(6).saturating_sub(now.duration_since(burst));
+            consider(settle.min(max_wait));
+        }
+        if self.heartbeat {
+            if let Some((_, _, time)) = self.emitted.as_ref() {
+                consider(Duration::from_secs(2).saturating_sub(now.duration_since(*time)));
+            }
+        }
+        soonest
+    }
+
     pub fn take_due(&mut self, now: Instant) -> Option<String> {
         let pending_due = self.pending.is_some_and(|(burst, changed)| {
             now.duration_since(changed) >= Duration::from_secs(1)
