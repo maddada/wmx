@@ -12,7 +12,11 @@ mod windows_version;
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    for name in ["WMX_FILE_DESCRIPTION", "WMX_PRODUCT_NAME", "WMX_PRODUCT_VERSION"] {
+    for name in [
+        "WMX_FILE_DESCRIPTION",
+        "WMX_PRODUCT_NAME",
+        "WMX_PRODUCT_VERSION",
+    ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
