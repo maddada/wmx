@@ -11,13 +11,23 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc::{sync_channel, SyncSender},
+        mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+
+/// One write queued for the dedicated ConPTY writer thread so neither the ConPTY
+/// reader thread nor IPC handlers ever block on `writer.write_all` while holding
+/// `Mutex<Terminal>`.
+struct PtyWrite {
+    bytes: Vec<u8>,
+    reply: Option<SyncSender<std::io::Result<()>>>,
+}
+
+const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Terminal {
     parser: vt100::Parser<super::callbacks::TerminalCallbacks>,
@@ -26,8 +36,6 @@ struct Terminal {
     title_subscribers: Vec<SyncSender<String>>,
     titles: super::title_events::Coalescer,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    process: std::os::windows::io::OwnedHandle,
     /// The application's current kitty keyboard flags, readable without the lock.
     keyboard: Arc<AtomicU8>,
     /// Open `chat-claim` connections; dropping a sender ends that connection.
@@ -103,6 +111,33 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
     let shell_pid = child
         .process_id()
         .context("PowerShell did not return a process id")?;
+    let process = Arc::new(
+        unsafe {
+            std::os::windows::io::BorrowedHandle::borrow_raw(
+                child
+                    .as_raw_handle()
+                    .context("Missing PowerShell process handle")?,
+            )
+        }
+        .try_clone_to_owned()?,
+    );
+    // Dedicated ConPTY writer thread breaks the full-duplex ConPTY deadlock where a
+    // blocked `writer.write_all` under `Mutex<Terminal>` prevents the reader thread
+    // from draining ConPTY output.
+    let (writer_tx, writer_rx) = sync_channel::<PtyWrite>(256);
+    thread::spawn(move || {
+        let mut writer = writer;
+        while let Ok(job) = writer_rx.recv() {
+            let result = writer.write_all(&job.bytes).and_then(|_| writer.flush());
+            let failed = result.is_err();
+            if let Some(reply) = job.reply {
+                let _ = reply.send(result);
+            }
+            if failed {
+                break;
+            }
+        }
+    });
     let terminal = Arc::new(Mutex::new(Terminal {
         parser: vt100::Parser::new_with_callbacks(
             size.rows,
@@ -115,15 +150,6 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
         title_subscribers: Vec::new(),
         titles: super::title_events::Coalescer::default(),
         master: pair.master,
-        writer,
-        process: unsafe {
-            std::os::windows::io::BorrowedHandle::borrow_raw(
-                child
-                    .as_raw_handle()
-                    .context("Missing PowerShell process handle")?,
-            )
-        }
-        .try_clone_to_owned()?,
         keyboard: Arc::new(AtomicU8::new(0)),
         chat_claims: BTreeMap::new(),
         next_chat_claim: 0,
@@ -149,6 +175,7 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
     let alive = Arc::new(AtomicBool::new(true));
     let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
     let output_terminal = terminal.clone();
+    let output_writer = writer_tx.clone();
     let output_alive = alive.clone();
     let output_wake = wake.clone();
     thread::spawn(move || {
@@ -157,14 +184,13 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
             if count == 0 {
                 break;
             }
-            let should_wake = {
+            let (should_wake, pending_writes) = {
                 let mut state = output_terminal.lock().unwrap_or_else(|e| e.into_inner());
                 let previous_title = state.parser.callbacks().title.clone();
                 let previous_status_gen = state.program_status.generation;
                 state.parser.process(&buffer[..count]);
-                if scan_program_status(&mut state, &buffer[..count]).is_err() {
-                    break;
-                }
+                let mut pending_writes = Vec::new();
+                scan_program_status(&mut state, &buffer[..count], &mut pending_writes);
                 let title = state.parser.callbacks().title.clone();
                 let title_changed = title != previous_title;
                 if title_changed {
@@ -177,15 +203,8 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
                     .keyboard_flags(state.parser.screen());
                 state.keyboard.store(keyboard, Ordering::Release);
                 let replies = std::mem::take(&mut state.parser.callbacks_mut().replies);
-                if state.subscribers.is_empty()
-                    && !replies.is_empty()
-                    && state
-                        .writer
-                        .write_all(&replies)
-                        .and_then(|_| state.writer.flush())
-                        .is_err()
-                {
-                    break;
+                if state.subscribers.is_empty() && !replies.is_empty() {
+                    pending_writes.extend_from_slice(&replies);
                 }
                 // The daemon answered any OSC 7501 feature query above, so client
                 // terminals must not see (and answer) it again.
@@ -193,8 +212,16 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
                     Some(stripped) => broadcast_output(&mut state, &stripped),
                     None => broadcast_output(&mut state, &buffer[..count]),
                 }
-                title_changed || status_changed
+                (title_changed || status_changed, pending_writes)
             };
+            if !pending_writes.is_empty() {
+                if let Err(TrySendError::Disconnected(_)) = output_writer.try_send(PtyWrite {
+                    bytes: pending_writes,
+                    reply: None,
+                }) {
+                    break;
+                }
+            }
             if should_wake {
                 notify_wake(&output_wake);
             }
@@ -217,6 +244,8 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
     let accepting = Arc::new(AtomicBool::new(true));
     let accept_flag = accepting.clone();
     let accept_terminal = terminal.clone();
+    let accept_writer = writer_tx.clone();
+    let accept_process = process.clone();
     let accept_endpoint = endpoint.clone();
     let accept_wake = wake.clone();
     let accept_thread = thread::spawn(move || {
@@ -234,11 +263,14 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
                         continue;
                     }
                     let state = accept_terminal.clone();
+                    let writer = accept_writer.clone();
+                    let process = accept_process.clone();
                     let endpoint = accept_endpoint.clone();
                     let wake = accept_wake.clone();
                     workers.push(thread::spawn(move || {
                         let mut error_stream = stream.try_clone().ok();
-                        if let Err(error) = serve(stream, state, &endpoint, &wake) {
+                        if let Err(error) = serve(stream, state, writer, process, &endpoint, &wake)
+                        {
                             if let Some(stream) = error_stream.as_mut() {
                                 let _ = write_frame(stream, &json!({"error": error.to_string()}));
                             }
@@ -285,6 +317,7 @@ pub(crate) fn run(launch: Launch) -> Result<()> {
         state.program_status_subscribers.clear();
         state.chat_claims.clear();
     }
+    drop(writer_tx);
     for worker in workers {
         let _ = worker.join();
     }
@@ -320,9 +353,41 @@ fn next_maintenance_wait(state: &Terminal, now: Instant) -> Duration {
     wait.max(Duration::from_millis(1))
 }
 
+fn send_pty_input(writer: &SyncSender<PtyWrite>, bytes: Vec<u8>) -> Result<()> {
+    let (reply_tx, reply_rx) = sync_channel(1);
+    let mut job = PtyWrite {
+        bytes,
+        reply: Some(reply_tx),
+    };
+    let deadline = Instant::now() + PTY_WRITE_TIMEOUT;
+    loop {
+        match writer.try_send(job) {
+            Ok(()) => break,
+            Err(TrySendError::Disconnected(_)) => {
+                bail!("Terminal writer closed");
+            }
+            Err(TrySendError::Full(returned)) => {
+                if Instant::now() >= deadline {
+                    bail!("Timed out queuing input to terminal");
+                }
+                job = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match reply_rx.recv_timeout(remaining) {
+        Ok(result) => Ok(result?),
+        Err(RecvTimeoutError::Timeout) => bail!("Timed out writing to terminal"),
+        Err(RecvTimeoutError::Disconnected) => bail!("Terminal writer closed"),
+    }
+}
+
 fn serve(
     mut stream: TcpStream,
     terminal: Arc<Mutex<Terminal>>,
+    writer: SyncSender<PtyWrite>,
+    process: Arc<std::os::windows::io::OwnedHandle>,
     endpoint: &Endpoint,
     wake: &(Mutex<u64>, Condvar),
 ) -> Result<()> {
@@ -341,12 +406,14 @@ fn serve(
     }
     if request.operation == "watch-title" {
         let (tx, rx) = sync_channel(64);
-        {
+        let initial_title = {
             let mut state = terminal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(title) = state.titles.last_emitted() {
-                write_frame(&mut stream, &json!({"title": title}))?;
-            }
+            let title = state.titles.last_emitted().map(str::to_string);
             state.title_subscribers.push(tx);
+            title
+        };
+        if let Some(title) = initial_title {
+            write_frame(&mut stream, &json!({"title": title}))?;
         }
         stream.set_read_timeout(Some(Duration::from_millis(1)))?;
         loop {
@@ -370,14 +437,13 @@ fn serve(
     }
     if request.operation == "watch-program-status" {
         let (tx, rx) = sync_channel::<Value>(64);
-        {
+        let initial_status = {
             let mut state = terminal.lock().unwrap_or_else(|e| e.into_inner());
-            write_frame(
-                &mut stream,
-                &json!({"programStatus": state.program_status.to_json()}),
-            )?;
+            let snapshot = state.program_status.to_json();
             state.program_status_subscribers.push(tx);
-        }
+            snapshot
+        };
+        write_frame(&mut stream, &json!({"programStatus": initial_status}))?;
         stream.set_read_timeout(Some(Duration::from_millis(1)))?;
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
@@ -437,13 +503,12 @@ fn serve(
     }
     if request.operation == "attach" {
         let (tx, rx) = sync_channel(256);
-        let keyboard;
         let client_id = request
             .data
             .get("clientId")
             .and_then(Value::as_u64)
             .unwrap_or_else(rand::random);
-        {
+        let (screen, title, keyboard) = {
             let mut state = terminal.lock().unwrap_or_else(|e| e.into_inner());
             if state.subscribers.contains_key(&client_id) {
                 bail!("Duplicate client id");
@@ -459,18 +524,21 @@ fn serve(
                 .map(str::to_string);
             state.display.attach(client_id, rows, cols, prompt_editor);
             state.elect_grid()?;
-            let snapshot = state.snapshot(true);
-            keyboard = state.keyboard.clone();
-            write_frame(
-                &mut stream,
-                &json!({"output": STANDARD.encode(snapshot), "keyboard": keyboard.load(Ordering::Acquire)}),
-            )?;
+            let screen = state.parser.screen().clone();
+            let title = state.parser.callbacks().title.clone();
+            let keyboard = state.keyboard.clone();
             state.subscribers.insert(client_id, tx);
-        }
+            (screen, title, keyboard)
+        };
         let _attachment = Attachment {
             terminal: terminal.clone(),
             client_id,
         };
+        let snapshot = format_scrollback_snapshot(screen, &title);
+        write_frame(
+            &mut stream,
+            &json!({"output": STANDARD.encode(snapshot), "keyboard": keyboard.load(Ordering::Acquire)}),
+        )?;
         stream.set_read_timeout(Some(Duration::from_millis(1)))?;
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
@@ -496,6 +564,60 @@ fn serve(
         }
         return Ok(());
     }
+    if request.operation == "kill" {
+        // CDXC:PlatformSupport 2026-09-14 WHY:
+        // portable-pty 0.9's cloned Windows killer treats successful TerminateProcess as an error.
+        // Use the owned process handle and the Win32 success convention so sleep receives its acknowledgement.
+        // Terminate outside `Mutex<Terminal>` so `wmx kill` never blocks behind terminal work.
+        use std::os::windows::io::AsRawHandle;
+        if unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.as_raw_handle(), 1)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        notify_wake(wake);
+        return write_frame(&mut stream, &json!({"ok": true}));
+    }
+    if request.operation == "input" {
+        let bytes = STANDARD.decode(
+            request
+                .data
+                .as_str()
+                .or_else(|| request.data.get("bytes").and_then(Value::as_str))
+                .context("Missing input")?,
+        )?;
+        {
+            let mut state = terminal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = request.data.get("clientId").and_then(Value::as_u64) {
+                state.display.input(id);
+                state.elect_grid()?;
+            }
+            state.program_status.note_input(&bytes);
+        }
+        send_pty_input(&writer, bytes)?;
+        return write_frame(&mut stream, &json!({"ok": true}));
+    }
+    if request.operation == "history" {
+        let vt = request.data.get("vt").and_then(Value::as_bool) == Some(true);
+        let scrollback = request
+            .data
+            .get("scrollback")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(10_000) as usize;
+        let screen = {
+            let state = terminal.lock().unwrap_or_else(|e| e.into_inner());
+            state.parser.screen().clone()
+        };
+        let bytes = super::history::capture(screen, scrollback, vt);
+        let response = if vt {
+            json!({"output": STANDARD.encode(bytes)})
+        } else {
+            json!({"text": String::from_utf8_lossy(&bytes)})
+        };
+        return write_frame(&mut stream, &response);
+    }
     let response = {
         let mut state = terminal.lock().unwrap_or_else(|e| e.into_inner());
         match request.operation.as_str() {
@@ -503,23 +625,6 @@ fn serve(
                 json!({"pid": endpoint.pid, "shellPid": endpoint.shell_pid, "name": endpoint.name,
                     "capabilities": ["client-visibility", "refresh", "detach", "keyboard-flags", "chat-claim", "program-status"], "wire_generation": WIRE_GENERATION,
                     "keyboard": state.keyboard.load(Ordering::Acquire)})
-            }
-            "input" => {
-                let bytes = STANDARD.decode(
-                    request
-                        .data
-                        .as_str()
-                        .or_else(|| request.data.get("bytes").and_then(Value::as_str))
-                        .context("Missing input")?,
-                )?;
-                if let Some(id) = request.data.get("clientId").and_then(Value::as_u64) {
-                    state.display.input(id);
-                    state.elect_grid()?;
-                }
-                state.writer.write_all(&bytes)?;
-                state.writer.flush()?;
-                state.program_status.note_input(&bytes);
-                json!({"ok": true})
             }
             "refresh-if-stale" => {
                 let rows = dimension(&request.data, "rows")?;
@@ -577,42 +682,10 @@ fn serve(
                 state.display.detach_terminals();
                 json!({"ok": true})
             }
-            "history" => {
-                let vt = request.data.get("vt").and_then(Value::as_bool) == Some(true);
-                let scrollback = request
-                    .data
-                    .get("scrollback")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    .min(10_000) as usize;
-                let bytes = super::history::capture(state.parser.screen(), scrollback, vt);
-                if vt {
-                    json!({"output": STANDARD.encode(bytes)})
-                } else {
-                    json!({"text": String::from_utf8_lossy(&bytes)})
-                }
-            }
             "prompt-editor-capability" => json!({"capability": state.display.prompt_editor()}),
             "grid" => {
                 let (rows, cols) = state.parser.screen().size();
                 state.display.snapshot(rows, cols)
-            }
-            "kill" => {
-                // CDXC:PlatformSupport 2026-09-14 WHY:
-                // portable-pty 0.9's cloned Windows killer treats successful TerminateProcess as an error.
-                // Use the owned process handle and the Win32 success convention so sleep receives its acknowledgement.
-                use std::os::windows::io::AsRawHandle;
-                if unsafe {
-                    windows_sys::Win32::System::Threading::TerminateProcess(
-                        state.process.as_raw_handle(),
-                        1,
-                    )
-                } == 0
-                {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-                notify_wake(wake);
-                json!({"ok": true})
             }
             _ => bail!("Unknown native session operation"),
         }
@@ -654,10 +727,11 @@ fn dimension(data: &Value, key: &str) -> Result<u16> {
         .with_context(|| format!("Invalid terminal {key}"))
 }
 
-/// Feed ConPTY output to the OSC 7501 scanner: store reports, answer the
-/// feature query (always, unlike device queries: an attached client terminal
-/// does not know the protocol), and apply the prompt-start and reset lifetimes.
-fn scan_program_status(state: &mut Terminal, output: &[u8]) -> std::io::Result<()> {
+/// Feed ConPTY output to the OSC 7501 scanner: store reports, queue any
+/// feature-query replies for the writer thread (always, unlike device queries:
+/// an attached client terminal does not know the protocol), and apply the
+/// prompt-start and reset lifetimes.
+fn scan_program_status(state: &mut Terminal, output: &[u8], pending_writes: &mut Vec<u8>) {
     use super::program_status::{parse_body, query_reply, Body, Event};
     let mut events = Vec::new();
     state.program_status_scanner.feed(output, &mut events);
@@ -674,8 +748,7 @@ fn scan_program_status(state: &mut Terminal, output: &[u8]) -> std::io::Result<(
                 terminator,
             } => match parse_body(&body, sequence_len) {
                 Body::Query => {
-                    state.writer.write_all(query_reply(terminator))?;
-                    state.writer.flush()?;
+                    pending_writes.extend_from_slice(query_reply(terminator));
                 }
                 Body::Report(report) => {
                     state.program_status.apply(report, now_ms);
@@ -705,7 +778,6 @@ fn scan_program_status(state: &mut Terminal, output: &[u8]) -> std::io::Result<(
             Event::FullReset => state.program_status.on_full_reset(),
         }
     }
-    Ok(())
 }
 
 /// Send a snapshot to `watch-program-status` streams when the records changed
@@ -766,19 +838,24 @@ fn synchronized_screen(screen: &vt100::Screen) -> Vec<u8> {
     output
 }
 
+fn append_title(output: &mut Vec<u8>, title: &str) {
+    if !title.is_empty() {
+        output.extend_from_slice(b"\x1b]2;");
+        output.extend_from_slice(title.as_bytes());
+        output.push(7);
+    }
+}
+
+fn format_scrollback_snapshot(screen: vt100::Screen, title: &str) -> Vec<u8> {
+    let mut output = super::history::snapshot(screen);
+    append_title(&mut output, title);
+    output
+}
+
 impl Terminal {
-    fn snapshot(&self, scrollback: bool) -> Vec<u8> {
-        let mut output = if scrollback {
-            super::history::snapshot(self.parser.screen())
-        } else {
-            synchronized_screen(self.parser.screen())
-        };
-        let title = &self.parser.callbacks().title;
-        if !title.is_empty() {
-            output.extend_from_slice(b"\x1b]2;");
-            output.extend_from_slice(title.as_bytes());
-            output.push(7);
-        }
+    fn visible_snapshot(&self) -> Vec<u8> {
+        let mut output = synchronized_screen(self.parser.screen());
+        append_title(&mut output, &self.parser.callbacks().title);
         output
     }
 
@@ -793,7 +870,7 @@ impl Terminal {
             pixel_height: 0,
         })?;
         self.parser.screen_mut().set_size(rows, cols);
-        let snapshot = self.snapshot(false);
+        let snapshot = self.visible_snapshot();
         self.subscribers
             .retain(|_, client| client.try_send(snapshot.clone()).is_ok());
         Ok(())

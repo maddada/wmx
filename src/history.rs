@@ -1,16 +1,15 @@
 /// Capture only the requested recent rows. Limit bytes before base64/JSON framing.
-pub(crate) fn capture(screen: &vt100::Screen, rows: usize, vt: bool) -> Vec<u8> {
+pub(crate) fn capture(screen: vt100::Screen, rows: usize, vt: bool) -> Vec<u8> {
     capture_inner(screen, rows, vt, false)
 }
 
 /// CDXC:Zmx 2026-09-24 WHY:
 /// Replayed history must cross the client's viewport before the live-grid clear; otherwise short scrollback is erased on attachment. zmx's serializeTerminalState follows the same two-phase replay contract.
-pub(crate) fn snapshot(screen: &vt100::Screen) -> Vec<u8> {
+pub(crate) fn snapshot(screen: vt100::Screen) -> Vec<u8> {
     capture_inner(screen, 10_000, true, true)
 }
 
-fn capture_inner(screen: &vt100::Screen, rows: usize, vt: bool, replay: bool) -> Vec<u8> {
-    let mut screen = screen.clone();
+fn capture_inner(mut screen: vt100::Screen, rows: usize, vt: bool, replay: bool) -> Vec<u8> {
     let (height, width) = screen.size();
     screen.set_scrollback(rows);
     let available = screen.scrollback();
